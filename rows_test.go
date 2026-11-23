@@ -4,18 +4,81 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
-	"testing"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/yugabyte/pgx/v5"
+	"github.com/yugabyte/pgx/v5/internal/pgmock"
 	"github.com/yugabyte/pgx/v5/pgconn"
+	"github.com/yugabyte/pgx/v5/pgproto3"
 	"github.com/yugabyte/pgx/v5/pgxtest"
 )
+
+func TestRowsValuesFieldCountMismatch(t *testing.T) {
+	for _, valueCount := range []int{0, 1, 4} {
+		t.Run(fmt.Sprintf("values=%d", valueCount), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			deadline, _ := ctx.Deadline()
+			require.NoError(t, server.SetDeadline(deadline))
+
+			values := make([][]byte, valueCount)
+			for i := range values {
+				values[i] = []byte("x")
+			}
+			script := &pgmock.Script{Steps: []pgmock.Step{
+				pgmock.ExpectAnyMessage(&pgproto3.StartupMessage{}),
+				pgmock.SendMessage(&pgproto3.AuthenticationOk{}),
+				pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"}),
+				pgmock.SendMessage(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"}),
+				pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+				pgmock.ExpectAnyMessage(&pgproto3.Query{}),
+				pgmock.SendMessage(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
+					{Name: []byte("a"), DataTypeOID: 25},
+					{Name: []byte("b"), DataTypeOID: 25},
+					{Name: []byte("c"), DataTypeOID: 25},
+				}}),
+				pgmock.SendMessage(&pgproto3.DataRow{Values: values}),
+				pgmock.SendMessage(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")}),
+				pgmock.SendMessage(&pgproto3.ReadyForQuery{TxStatus: 'I'}),
+				pgmock.ExpectMessage(&pgproto3.Terminate{}),
+			}}
+			serverDone := make(chan error, 1)
+			go func() {
+				serverDone <- script.Run(pgproto3.NewBackend(server, server))
+			}()
+
+			config, err := pgx.ParseConfig("host=localhost sslmode=disable")
+			require.NoError(t, err)
+			config.DialFunc = func(context.Context, string, string) (net.Conn, error) { return client, nil }
+			config.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+			conn, err := pgx.ConnectConfig(ctx, config)
+			require.NoError(t, err)
+			defer conn.Close(ctx)
+			rows, err := conn.Query(ctx, "select 1")
+			require.NoError(t, err)
+			require.True(t, rows.Next())
+			decoded, err := rows.Values()
+			require.EqualError(t, err, fmt.Sprintf("number of field descriptions must equal number of values, got 3 and %d", valueCount))
+			require.Nil(t, decoded)
+			require.Same(t, err, rows.Err())
+			require.False(t, rows.Next())
+			_, err = rows.Values()
+			require.EqualError(t, err, "rows is closed")
+			require.NoError(t, conn.Close(ctx))
+			require.NoError(t, <-serverDone)
+		})
+	}
+}
 
 type testRowScanner struct {
 	name string
@@ -670,6 +733,76 @@ func TestRowToStructByName(t *testing.T) {
 	})
 }
 
+func TestRowToStructByNameDoublePointer(t *testing.T) {
+	type person struct {
+		Last      string
+		First     **string
+		Age       int32
+		AccountID string
+	}
+
+	defaultConnTestRunner.RunTest(context.Background(), t, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
+		rows, _ := conn.Query(ctx, `select 'John' as first, 'Smith' as last, n as age, 'd5e49d3f' as account_id from generate_series(0, 9) n`)
+		slice, err := pgx.CollectRows(rows, pgx.RowToStructByName[person])
+		assert.NoError(t, err)
+
+		assert.Len(t, slice, 10)
+		for i := range slice {
+			assert.Equal(t, "Smith", slice[i].Last)
+			assert.Equal(t, "John", **slice[i].First)
+			assert.EqualValues(t, i, slice[i].Age)
+			assert.Equal(t, "d5e49d3f", slice[i].AccountID)
+		}
+
+		rows, _ = conn.Query(ctx, `select NULL as first, 'Smith' as last, n as age, 'd5e49d3f' as account_id from generate_series(0, 9) n`)
+		slice, err = pgx.CollectRows(rows, pgx.RowToStructByName[person])
+		assert.NoError(t, err)
+
+		assert.Len(t, slice, 10)
+		for i := range slice {
+			assert.Equal(t, "Smith", slice[i].Last)
+			assert.Nil(t, slice[i].First)
+			assert.EqualValues(t, i, slice[i].Age)
+			assert.Equal(t, "d5e49d3f", slice[i].AccountID)
+		}
+	})
+}
+
+func TestRowToStructByNameTriplePointer(t *testing.T) {
+	type person struct {
+		Last      string
+		First     ***string
+		Age       int32
+		AccountID string
+	}
+
+	defaultConnTestRunner.RunTest(context.Background(), t, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
+		rows, _ := conn.Query(ctx, `select 'John' as first, 'Smith' as last, n as age, 'd5e49d3f' as account_id from generate_series(0, 9) n`)
+		slice, err := pgx.CollectRows(rows, pgx.RowToStructByName[person])
+		assert.NoError(t, err)
+
+		assert.Len(t, slice, 10)
+		for i := range slice {
+			assert.Equal(t, "Smith", slice[i].Last)
+			assert.Equal(t, "John", ***slice[i].First)
+			assert.EqualValues(t, i, slice[i].Age)
+			assert.Equal(t, "d5e49d3f", slice[i].AccountID)
+		}
+
+		rows, _ = conn.Query(ctx, `select NULL as first, 'Smith' as last, n as age, 'd5e49d3f' as account_id from generate_series(0, 9) n`)
+		slice, err = pgx.CollectRows(rows, pgx.RowToStructByName[person])
+		assert.NoError(t, err)
+
+		assert.Len(t, slice, 10)
+		for i := range slice {
+			assert.Equal(t, "Smith", slice[i].Last)
+			assert.Nil(t, slice[i].First)
+			assert.EqualValues(t, i, slice[i].Age)
+			assert.Equal(t, "d5e49d3f", slice[i].AccountID)
+		}
+	})
+}
+
 func TestRowToStructByNameDbTags(t *testing.T) {
 	type person struct {
 		Last             string `db:"last_name"`
@@ -702,6 +835,45 @@ func TestRowToStructByNameDbTags(t *testing.T) {
 		rows, _ = conn.Query(ctx, `select 'John' as first_name, 'Smith' as last_name, n as age, 'd5e49d3f' as account_id, '5e49d321' as account__id, null as ignore from generate_series(0, 9) n`)
 		_, err = pgx.CollectRows(rows, pgx.RowToAddrOfStructByName[person])
 		assert.ErrorContains(t, err, "struct doesn't have corresponding row field ignore")
+	})
+}
+
+// A db tag must match its column case-insensitively. PostgreSQL folds unquoted
+// identifiers to lower case, so a column aliased `as Region` comes back as
+// "region" and has to match a `db:"Region"` tag. See
+// https://github.com/jackc/pgx/issues/2296.
+func TestRowToStructByNameDbTagsCaseInsensitive(t *testing.T) {
+	type record struct {
+		Region string `db:"Region"`
+	}
+
+	defaultConnTestRunner.RunTest(context.Background(), t, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
+		rows, _ := conn.Query(ctx, `select 'east' as Region`)
+		slice, err := pgx.CollectRows(rows, pgx.RowToStructByName[record])
+		require.NoError(t, err)
+		require.Len(t, slice, 1)
+		assert.Equal(t, "east", slice[0].Region)
+	})
+}
+
+func TestRowToStructByNameDbTagsPreferExactMatch(t *testing.T) {
+	type record struct {
+		Lower  int32  `db:"foo"`
+		Upper  int32  `db:"FOO"`
+		Region string `db:"Region"`
+	}
+
+	defaultConnTestRunner.RunTest(context.Background(), t, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
+		for _, query := range []string{
+			`select 1 as foo, 2 as "FOO", 'east' as region`,
+			`select 2 as "FOO", 1 as foo, 'east' as region`,
+		} {
+			rows, err := conn.Query(ctx, query)
+			require.NoError(t, err)
+			got, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[record])
+			require.NoError(t, err)
+			require.Equal(t, record{Lower: 1, Upper: 2, Region: "east"}, got)
+		}
 	})
 }
 
@@ -995,4 +1167,36 @@ insert into products (name, price) values
 	// Cheeseburger: $10
 	// Fries: $5
 	// Soft Drink: $3
+}
+
+// Rows.TypeMap is available even when Rows.Conn is nil, so a caller can decode raw values itself.
+func TestRowsTypeMapWithoutConn(t *testing.T) {
+	t.Parallel()
+
+	defaultConnTestRunner.RunTest(context.Background(), t, func(ctx context.Context, t testing.TB, conn *pgx.Conn) {
+		pgxtest.SkipCockroachDB(t, conn, "Server does not support pipeline mode")
+
+		pipeline := conn.PgConn().StartPipeline(ctx)
+		pipeline.SendQueryParams(`select 'Adam'::text`, nil, nil, nil, nil)
+		require.NoError(t, pipeline.Sync())
+
+		results, err := pipeline.GetResults()
+		require.NoError(t, err)
+		rr, ok := results.(*pgconn.ResultReader)
+		require.True(t, ok)
+
+		rows := pgx.RowsFromResultReader(conn.TypeMap(), rr)
+		require.Nil(t, rows.Conn(), "this Rows has no Conn, which is what makes TypeMap necessary")
+		require.Same(t, conn.TypeMap(), rows.TypeMap())
+
+		require.True(t, rows.Next())
+		fd := rows.FieldDescriptions()[0]
+		var name string
+		require.NoError(t, rows.TypeMap().Scan(fd.DataTypeOID, fd.Format, rows.RawValues()[0], &name))
+		require.Equal(t, "Adam", name)
+
+		rows.Close()
+		require.NoError(t, rows.Err())
+		require.NoError(t, pipeline.Close())
+	})
 }

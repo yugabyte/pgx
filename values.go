@@ -3,8 +3,8 @@ package pgx
 import (
 	"errors"
 
-	"github.com/yugabyte/pgx/v5/pgtype"
 	"github.com/yugabyte/pgx/v5/internal/pgio"
+	"github.com/yugabyte/pgx/v5/pgtype"
 )
 
 // PostgreSQL format codes
@@ -51,6 +51,17 @@ func tryScanStringCopyValueThenEncode(m *pgtype.Map, buf []byte, oid uint32, arg
 			return nil, errors.New("not a string and cannot be encoded as text")
 		}
 		s = string(textBuf)
+	}
+
+	// Check if this is an array type. If so, use an ArraySetter to preserve
+	// array dimensions during CopyFrom.
+	if typ, ok := m.TypeForOID(oid); ok {
+		if _, ok := typ.Codec.(*pgtype.ArrayCodec); ok {
+			var arr pgtype.Array[any]
+			if err := m.Scan(oid, TextFormatCode, []byte(s), &arr); err == nil {
+				return m.Encode(oid, BinaryFormatCode, arr, buf)
+			}
+		}
 	}
 
 	var v any
