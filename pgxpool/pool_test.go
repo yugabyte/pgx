@@ -5,14 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"github.com/yugabyte/pgx/v5"
+	"github.com/yugabyte/pgx/v5/internal/pgmock"
+	"github.com/yugabyte/pgx/v5/pgproto3"
 	"github.com/yugabyte/pgx/v5/pgxpool"
 	"github.com/yugabyte/pgx/v5/pgxtest"
 )
@@ -39,6 +44,119 @@ func TestConnectConfig(t *testing.T) {
 	require.NoError(t, err)
 	assertConfigsEqual(t, config, pool.Config(), "Pool.Config() returns original config")
 	pool.Close()
+}
+
+func TestPoolBackgroundConnectionsContext(t *testing.T) {
+	for _, minimum := range []string{"MinConns", "MinIdleConns"} {
+		for _, cancellation := range []string{"before NewWithConfig", "after NewWithConfig", "deadline"} {
+			t.Run(minimum+"/"+cancellation, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx := context.WithValue(context.Background(), ctxKey("pool constructor"), "value")
+					ctx, cancel := context.WithTimeout(ctx, time.Second)
+					defer cancel()
+					if cancellation == "before NewWithConfig" {
+						cancel()
+					}
+
+					config, err := pgxpool.ParseConfig("")
+					require.NoError(t, err)
+					config.MaxConns = 1
+					config.HealthCheckPeriod = time.Hour
+					if minimum == "MinConns" {
+						config.MinConns = 1
+					} else {
+						config.MinIdleConns = 1
+					}
+
+					hookContexts := make(chan context.Context, 1)
+					hookErrors := make(chan error, 1)
+					config.BeforeConnect = func(ctx context.Context, _ *pgx.ConnConfig) error {
+						hookContexts <- ctx
+						<-ctx.Done()
+						hookErrors <- ctx.Err()
+						return ctx.Err()
+					}
+
+					start := time.Now()
+					pool, err := pgxpool.NewWithConfig(ctx, config)
+					require.NoError(t, err)
+					defer pool.Close()
+					hookCtx := <-hookContexts
+					if cancellation == "after NewWithConfig" {
+						cancel()
+					}
+
+					require.Equal(t, "value", hookCtx.Value(ctxKey("pool constructor")))
+					deadline, ok := hookCtx.Deadline()
+					require.True(t, ok)
+					require.Equal(t, start.Add(time.Minute), deadline)
+
+					time.Sleep(59 * time.Second)
+					synctest.Wait()
+					require.Error(t, ctx.Err())
+					require.NoError(t, hookCtx.Err())
+					require.EqualValues(t, 1, pool.Stat().ConstructingConns())
+
+					time.Sleep(time.Second)
+					synctest.Wait()
+					require.ErrorIs(t, <-hookErrors, context.DeadlineExceeded)
+					require.Zero(t, pool.Stat().TotalConns())
+
+					// The health check retries with a fresh 60-second timeout after the startup attempt fails.
+					time.Sleep(config.HealthCheckPeriod)
+					synctest.Wait()
+					hookCtx = <-hookContexts
+					deadline, ok = hookCtx.Deadline()
+					require.True(t, ok)
+					require.Equal(t, time.Now().Add(time.Minute), deadline)
+					time.Sleep(59 * time.Second)
+					synctest.Wait()
+					require.NoError(t, hookCtx.Err())
+					require.EqualValues(t, 1, pool.Stat().ConstructingConns())
+					time.Sleep(time.Second)
+					synctest.Wait()
+					require.ErrorIs(t, <-hookErrors, context.DeadlineExceeded)
+					require.Zero(t, pool.Stat().TotalConns())
+				})
+			})
+		}
+	}
+}
+
+func TestPoolInitialConnectionError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config, err := pgxpool.ParseConfig("")
+		require.NoError(t, err)
+		config.MinConns = 1
+		config.MaxConns = 1
+		config.HealthCheckPeriod = time.Hour
+
+		initialErr := errors.New("initial connection failed")
+		acquireErr := errors.New("acquired connection failed")
+		finishInitial := make(chan struct{})
+		var attempts atomic.Int32
+		config.BeforeConnect = func(ctx context.Context, _ *pgx.ConnConfig) error {
+			if attempts.Add(1) == 1 {
+				<-finishInitial
+				return initialErr
+			}
+			return acquireErr
+		}
+
+		pool, err := pgxpool.NewWithConfig(context.Background(), config)
+		require.NoError(t, err)
+		defer pool.Close()
+		synctest.Wait()
+		require.EqualValues(t, 1, pool.Stat().ConstructingConns())
+		close(finishInitial)
+		synctest.Wait()
+		require.Zero(t, pool.Stat().TotalConns())
+
+		// The initial error is discarded. Acquire makes a new attempt and returns its error.
+		_, err = pool.Acquire(context.Background())
+		require.ErrorIs(t, err, acquireErr)
+		require.EqualValues(t, 2, attempts.Load())
+	})
 }
 
 func TestParseConfigExtractsPoolArguments(t *testing.T) {
@@ -414,20 +532,18 @@ func TestPoolBeforeAcquire(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 
-	conns := make([]*pgxpool.Conn, 4)
-	for i := range conns {
-		conns[i], err = db.Acquire(ctx)
-		assert.NoError(t, err)
-	}
-
-	for _, c := range conns {
-		c.Release()
-	}
+	func() {
+		for range 4 {
+			conn, err := db.Acquire(ctx)
+			require.NoError(t, err)
+			defer conn.Release()
+		}
+	}()
 	waitForReleaseToComplete()
 
 	assert.EqualValues(t, 8, acquireAttempts)
 
-	conns = db.AcquireAllIdle(ctx)
+	conns := db.AcquireAllIdle(ctx)
 	assert.Len(t, conns, 2)
 
 	for _, c := range conns {
@@ -1413,6 +1529,8 @@ func TestPoolAcquireUnlimitedLifetimeDoesNotExpire(t *testing.T) {
 	// acquire-time expiry check must not treat such connections as expired,
 	// otherwise Acquire destroys and recreates them in a loop and ultimately fails.
 	config.MaxConnLifetime = 0
+	// Wait for the health check to return the connection instead of creating another.
+	config.MaxConns = 1
 	config.HealthCheckPeriod = 100 * time.Millisecond
 
 	pool, err := pgxpool.NewWithConfig(ctx, config)
@@ -1436,8 +1554,9 @@ func TestPoolAcquireUnlimitedLifetimeDoesNotExpire(t *testing.T) {
 	for range 5 {
 		c, err = pool.Acquire(ctx)
 		require.NoError(t, err)
-		require.Same(t, firstConn, c.Conn())
+		currentConn := c.Conn()
 		c.Release()
+		require.Same(t, firstConn, currentConn)
 		waitForReleaseToComplete()
 	}
 
@@ -1491,4 +1610,128 @@ func TestPoolAcquirePingTimeout(t *testing.T) {
 	assert.Nil(t, ctx.Err())
 	assert.NotSame(t, originalConn, newConn,
 		"Expected new connection due to ping timeout, but got same connection")
+}
+
+// https://github.com/jackc/pgx/issues/2680
+func TestPoolAcquireCanceledDuringPingKeepsConn(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	config, err := pgxpool.ParseConfig(os.Getenv("PGX_TEST_DATABASE"))
+	require.NoError(t, err)
+
+	config.ConnConfig.DialFunc = newDelayProxyDialFunc(200 * time.Millisecond)
+	config.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return true }
+	config.MaxConns = 1
+
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	require.NoError(t, err)
+	defer pool.Close()
+
+	c, err := pool.Acquire(ctx)
+	require.NoError(t, err)
+	originalConn := c.Conn()
+	c.Release()
+
+	acquireCtx, acquireCancel := context.WithCancel(ctx)
+	defer acquireCancel()
+	time.AfterFunc(50*time.Millisecond, acquireCancel)
+	c, err = pool.Acquire(acquireCtx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, c)
+
+	c, err = pool.Acquire(ctx)
+	require.NoError(t, err)
+	newConn := c.Conn()
+	c.Release()
+
+	require.Same(t, originalConn, newConn)
+	require.EqualValues(t, 1, pool.Stat().NewConnsCount())
+}
+
+func TestPoolAcquireCanceledDuringStalledPing(t *testing.T) {
+	for _, pingTimeout := range []time.Duration{0, 10 * time.Second} {
+		t.Run(pingTimeout.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := net.Pipe()
+				defer client.Close()
+				defer server.Close()
+				pingStarted := make(chan struct{})
+				serverDone := make(chan error, 1)
+				go func() {
+					defer server.Close()
+					backend := pgproto3.NewBackend(server, server)
+					script := pgmock.Script{Steps: append(pgmock.AcceptUnauthenticatedConnRequestSteps(),
+						pgmock.ExpectAnyMessage(&pgproto3.Query{}))}
+					if err := script.Run(backend); err != nil {
+						serverDone <- err
+						close(pingStarted)
+						return
+					}
+					close(pingStarted)
+					// Never answer the ping. Only connection cleanup can finish this.
+					serverDone <- pgmock.WaitForClose().Step(backend)
+				}()
+
+				config, err := pgxpool.ParseConfig("host=127.0.0.1 sslmode=disable")
+				require.NoError(t, err)
+				config.MaxConns = 1
+				config.HealthCheckPeriod = time.Hour
+				config.PingTimeout = pingTimeout
+				config.ShouldPing = func(context.Context, pgxpool.ShouldPingParams) bool { return true }
+				var dialed bool
+				config.ConnConfig.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+					if dialed {
+						return nil, errors.New("no additional connections")
+					}
+					dialed = true
+					return client, nil
+				}
+				pool, err := pgxpool.NewWithConfig(context.Background(), config)
+				require.NoError(t, err)
+				defer func() {
+					client.Close()
+					server.Close()
+					pool.Close()
+				}()
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				acquireDone := make(chan error, 1)
+				go func() {
+					c, err := pool.Acquire(ctx)
+					if c != nil {
+						c.Release()
+					}
+					acquireDone <- err
+				}()
+				<-pingStarted
+				cancel()
+				require.ErrorIs(t, <-acquireDone, context.Canceled)
+				synctest.Wait()
+				require.EqualValues(t, 1, pool.Stat().AcquiredConns())
+
+				closeDone := make(chan struct{})
+				go func() { pool.Close(); close(closeDone) }()
+				timeout := time.Minute
+				if pingTimeout > 0 {
+					timeout = pingTimeout
+				}
+				time.Sleep(timeout - time.Second)
+				synctest.Wait()
+				require.EqualValues(t, 1, pool.Stat().AcquiredConns())
+				time.Sleep(time.Second)
+				synctest.Wait()
+				require.Zero(t, pool.Stat().TotalConns())
+				select {
+				case <-closeDone:
+				default:
+					t.Fatal("Close is still waiting for the abandoned ping")
+				}
+				require.NoError(t, <-serverDone)
+			})
+		})
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -359,7 +360,7 @@ func TestConnectTLSPasswordProtectedClientCertWithSSLPassword(t *testing.T) {
 		t.Skipf("Skipping due to missing environment variable %v", "PGX_SSL_PASSWORD")
 	}
 
-	connString += " sslpassword=" + os.Getenv("PGX_SSL_PASSWORD")
+	connString += " sslcertmode=require sslpassword=" + os.Getenv("PGX_SSL_PASSWORD")
 
 	conn, err := pgconn.Connect(ctx, connString)
 	require.NoError(t, err)
@@ -1325,6 +1326,118 @@ func TestConnExecContextPrecanceled(t *testing.T) {
 	ensureConnValid(t, pgConn)
 }
 
+// cancelDuringWriteConn delays returning from Write until the context has been canceled and the background reader's
+// read has been interrupted by the resulting deadline, after the response to the write was already received.
+type cancelDuringWriteConn struct {
+	net.Conn
+	armed    atomic.Bool
+	cancel   context.CancelFunc
+	reads    chan error
+	readSize int
+	response []byte
+}
+
+func (c *cancelDuringWriteConn) Read(p []byte) (int, error) {
+	if c.armed.Load() && c.readSize > 0 && len(p) > c.readSize {
+		p = p[:c.readSize]
+	}
+	n, err := c.Conn.Read(p)
+	if c.armed.Load() {
+		// Socket reads can split both message headers and bodies. Only signal the writer once the complete response,
+		// including ReadyForQuery, has arrived. This wrapper must be used with TLS disabled so it sees protocol messages.
+		c.response = append(c.response, p[:n]...)
+		for len(c.response) >= 5 {
+			messageLen := 1 + int(binary.BigEndian.Uint32(c.response[1:5]))
+			if len(c.response) < messageLen {
+				break
+			}
+			if c.response[0] == 'Z' { // ReadyForQuery
+				c.reads <- nil
+			}
+			c.response = c.response[messageLen:]
+		}
+		if err != nil {
+			c.reads <- err
+		}
+	}
+	return n, err
+}
+
+func (c *cancelDuringWriteConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if c.armed.Load() {
+		defer c.armed.Store(false)
+		if err != nil {
+			return n, err
+		}
+		if readErr := <-c.reads; readErr != nil {
+			return n, fmt.Errorf("expected response before cancel: %w", readErr)
+		}
+		c.cancel()
+		if readErr := <-c.reads; !errors.Is(readErr, os.ErrDeadlineExceeded) {
+			return n, fmt.Errorf("expected background read deadline after cancel, got %v", readErr)
+		}
+	}
+	return n, err
+}
+
+// https://github.com/jackc/pgx/issues/2673
+func TestConnExecParamsContextCanceledAfterResponseBuffered(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name     string
+		readSize int
+	}{
+		{name: "normal reads"},
+		{name: "one-byte reads", readSize: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+			defer cancel()
+
+			config, err := pgconn.ParseConfig(os.Getenv("PGX_TEST_DATABASE"))
+			require.NoError(t, err)
+			// The connection wrapper inspects PostgreSQL message boundaries before the frontend reads the buffered response.
+			config.TLSConfig = nil
+			config.Fallbacks = nil
+
+			var conn *cancelDuringWriteConn
+			config.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+				netConn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				conn = &cancelDuringWriteConn{Conn: netConn, reads: make(chan error, 2), readSize: tt.readSize}
+				return conn, nil
+			}
+
+			pgConn, err := pgconn.ConnectConfig(ctx, config)
+			require.NoError(t, err)
+			defer closeConn(t, pgConn)
+
+			queryCtx, queryCancel := context.WithCancel(ctx)
+			defer queryCancel()
+			conn.cancel = queryCancel
+			conn.armed.Store(true)
+
+			result := pgConn.ExecParams(queryCtx, "select 1", nil, nil, nil, nil).Read()
+			require.NoError(t, result.Err)
+			require.Len(t, result.Rows, 1)
+			require.Equal(t, "1", string(result.Rows[0][0]))
+			require.ErrorIs(t, queryCtx.Err(), context.Canceled)
+			require.False(t, pgConn.IsClosed())
+
+			result = pgConn.ExecParams(ctx, "select 2", nil, nil, nil, nil).Read()
+			require.NoError(t, result.Err)
+			require.Len(t, result.Rows, 1)
+			require.Equal(t, "2", string(result.Rows[0][0]))
+
+			ensureConnValid(t, pgConn)
+		})
+	}
+}
+
 func TestConnExecParams(t *testing.T) {
 	t.Parallel()
 
@@ -2121,6 +2234,73 @@ func TestConnExecBatchWriteError(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	require.True(t, pgConn.IsClosed())
+}
+
+// https://github.com/jackc/pgx/issues/2687
+func TestConnContextCanceledDuringWrite(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name string
+		run  func(ctx context.Context, pgConn *pgconn.PgConn) error
+	}{
+		{name: "Exec", run: func(ctx context.Context, pgConn *pgconn.PgConn) error {
+			_, err := pgConn.Exec(ctx, "select 1").ReadAll()
+			return err
+		}},
+		{name: "ExecParams", run: func(ctx context.Context, pgConn *pgconn.PgConn) error {
+			_, err := pgConn.ExecParams(ctx, "select 1", nil, nil, nil, nil).Close()
+			return err
+		}},
+		{name: "ExecPrepared", run: func(ctx context.Context, pgConn *pgconn.PgConn) error {
+			_, err := pgConn.ExecPrepared(ctx, "ps1", nil, nil, nil).Close()
+			return err
+		}},
+		{name: "Prepare", run: func(ctx context.Context, pgConn *pgconn.PgConn) error {
+			_, err := pgConn.Prepare(ctx, "ps1", "select 1", nil)
+			return err
+		}},
+		{name: "Deallocate", run: func(ctx context.Context, pgConn *pgconn.PgConn) error {
+			return pgConn.Deallocate(ctx, "ps1")
+		}},
+		{name: "CopyTo", run: func(ctx context.Context, pgConn *pgconn.PgConn) error {
+			_, err := pgConn.CopyTo(ctx, io.Discard, "copy (select 1) to stdout")
+			return err
+		}},
+		{name: "CopyFrom", run: func(ctx context.Context, pgConn *pgconn.PgConn) error {
+			_, err := pgConn.CopyFrom(ctx, strings.NewReader("1\n"), "copy foo from stdin")
+			return err
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			config, err := pgconn.ParseConfig("host=127.0.0.1 sslmode=disable")
+			require.NoError(t, err)
+
+			clientConn, serverConn := net.Pipe()
+			defer serverConn.Close()
+
+			pgConn, err := pgconn.Construct(&pgconn.HijackedConn{
+				Conn:              clientConn,
+				TxStatus:          'I',
+				ParameterStatuses: map[string]string{},
+				Config:            config,
+			})
+			require.NoError(t, err)
+			defer pgConn.Close(context.Background())
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			go func() {
+				// Nobody reads the rest of the message so the write stays blocked until the context is canceled.
+				serverConn.Read(make([]byte, 1))
+				cancel()
+			}()
+
+			err = tt.run(ctx, pgConn)
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
 }
 
 func TestConnExecBatchDeferredError(t *testing.T) {
@@ -3270,6 +3450,104 @@ func TestExecOnClosedConnErrConnClosed(t *testing.T) {
 	_, err = pgConn.Exec(ctx, "select 1").ReadAll()
 	require.Error(t, err)
 	assert.ErrorIs(t, err, pgconn.ErrConnClosed)
+}
+
+// When the connection is lost after a statement was written, the server may already have executed it. The resulting
+// error must not be SafeToRetry, or a caller that retries on SafeToRetry could run a statement such as COMMIT twice.
+// See https://github.com/jackc/pgx/issues/2700.
+func TestConnLostAfterStatementWrittenIsNotSafeToRetry(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name           string
+		expectedSteps  []pgmock.Step
+		run            func(ctx context.Context, pgConn *pgconn.PgConn) error
+		wantConnClosed bool
+	}{
+		{
+			name: "Exec",
+			expectedSteps: []pgmock.Step{
+				pgmock.ExpectMessage(&pgproto3.Query{String: "commit"}),
+			},
+			run: func(ctx context.Context, pgConn *pgconn.PgConn) error {
+				_, err := pgConn.Exec(ctx, "commit").ReadAll()
+				return err
+			},
+			wantConnClosed: true,
+		},
+		{
+			// Already not retryable; guards the extended protocol path.
+			name: "ExecParams",
+			expectedSteps: []pgmock.Step{
+				pgmock.ExpectAnyMessage(&pgproto3.Parse{}),
+				pgmock.ExpectAnyMessage(&pgproto3.Bind{}),
+				pgmock.ExpectAnyMessage(&pgproto3.Describe{}),
+				pgmock.ExpectAnyMessage(&pgproto3.Execute{}),
+				pgmock.ExpectAnyMessage(&pgproto3.Sync{}),
+			},
+			run: func(ctx context.Context, pgConn *pgconn.PgConn) error {
+				_, err := pgConn.ExecParams(ctx, "commit", nil, nil, nil, nil).Close()
+				return err
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			// The mock server reads the statement and then closes the connection without replying.
+			steps := pgmock.AcceptUnauthenticatedConnRequestSteps()
+			steps = append(steps, tt.expectedSteps...)
+			script := &pgmock.Script{Steps: steps}
+
+			ln, err := net.Listen("tcp", "127.0.0.1:")
+			require.NoError(t, err)
+			defer ln.Close()
+
+			serverErrChan := make(chan error, 1)
+			go func() {
+				defer close(serverErrChan)
+
+				conn, err := ln.Accept()
+				if err != nil {
+					serverErrChan <- err
+					return
+				}
+				defer conn.Close()
+
+				err = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				if err != nil {
+					serverErrChan <- err
+					return
+				}
+
+				err = script.Run(pgproto3.NewBackend(conn, conn))
+				if err != nil {
+					serverErrChan <- err
+					return
+				}
+			}()
+
+			host, port, _ := strings.Cut(ln.Addr().String(), ":")
+			connStr := fmt.Sprintf("sslmode=disable host=%s port=%s", host, port)
+
+			pgConn, err := pgconn.Connect(ctx, connStr)
+			require.NoError(t, err)
+			defer pgConn.Close(ctx)
+
+			err = tt.run(ctx, pgConn)
+			require.Error(t, err)
+			if tt.wantConnClosed {
+				assert.EqualError(t, err, "conn closed")
+				assert.ErrorIs(t, err, pgconn.ErrConnClosed)
+			}
+			assert.False(t, pgconn.SafeToRetry(err), "statement was already written: %v", err)
+
+			require.NoError(t, <-serverErrChan)
+		})
+	}
 }
 
 func TestConnCloseWhileCancellableQueryInProgress(t *testing.T) {
@@ -4608,6 +4886,65 @@ func TestConnOnPgError(t *testing.T) {
 	assert.True(t, pgConn.IsClosed())
 }
 
+func TestConnOnPgErrorClosesConnection(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		clientConn.Close()
+		serverConn.Close()
+	})
+	require.NoError(t, serverConn.SetDeadline(time.Now().Add(5*time.Second)))
+
+	steps := pgmock.AcceptUnauthenticatedConnRequestSteps()
+	steps = append(steps,
+		pgmock.ExpectAnyMessage(&pgproto3.Query{}),
+		pgmock.SendMessage(&pgproto3.ErrorResponse{
+			Severity: "FATAL",
+			Code:     "57P01",
+			Message:  "terminating connection due to administrator command",
+		}),
+		pgmock.ExpectAnyMessage(&pgproto3.Terminate{}),
+	)
+	script := &pgmock.Script{Steps: steps}
+	serverErrChan := make(chan error, 1)
+	go func() {
+		serverErrChan <- script.Run(pgproto3.NewBackend(serverConn, serverConn))
+	}()
+
+	config, err := pgconn.ParseConfig("host=127.0.0.1 sslmode=disable")
+	require.NoError(t, err)
+	config.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		return clientConn, nil
+	}
+	callbackCalled := false
+	config.OnPgError = func(c *pgconn.PgConn, pgErr *pgconn.PgError) bool {
+		callbackCalled = true
+		// Close synchronously, then request closure through the callback's return value too.
+		require.NoError(t, c.Close(ctx))
+		return false
+	}
+
+	conn, err := pgconn.ConnectConfig(ctx, config)
+	require.NoError(t, err)
+	_, err = conn.Exec(ctx, "select 1").ReadAll()
+	var pgErr *pgconn.PgError
+	require.ErrorAs(t, err, &pgErr)
+	require.Equal(t, "FATAL", pgErr.Severity)
+	require.Equal(t, "57P01", pgErr.Code)
+	require.True(t, callbackCalled)
+	require.True(t, conn.IsClosed())
+	select {
+	case <-conn.CleanupDone():
+	default:
+		t.Fatal("connection cleanup did not complete")
+	}
+	require.NoError(t, <-serverErrChan)
+}
+
 func TestConnCustomData(t *testing.T) {
 	t.Parallel()
 
@@ -5339,6 +5676,69 @@ func TestAsyncCloseDrainsBeforeClose(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("timed out waiting for server")
 	}
+}
+
+// closeNotifyConn sends on closed each time Close is called.
+type closeNotifyConn struct {
+	net.Conn
+	closed chan struct{}
+}
+
+func (c *closeNotifyConn) Close() error {
+	c.closed <- struct{}{}
+	return c.Conn.Close()
+}
+
+// A connection that fails during startup has no query to cancel, so it must not dial the server to send a cancel request.
+func TestConnectFailureDoesNotSendCancelRequest(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		clientConn.Close()
+		serverConn.Close()
+	})
+	require.NoError(t, serverConn.SetDeadline(time.Now().Add(30*time.Second)))
+
+	// Drop the connection before ReadyForQuery. Unlike an ErrorResponse, the resulting I/O error goes through asyncClose.
+	script := &pgmock.Script{Steps: pgmock.AcceptUnauthenticatedConnRequestSteps()[:3]}
+	serverErrChan := make(chan error, 1)
+	go func() {
+		err := script.Run(pgproto3.NewBackend(serverConn, serverConn))
+		serverConn.Close()
+		serverErrChan <- err
+	}()
+
+	config, err := pgconn.ParseConfig("host=127.0.0.1 sslmode=disable")
+	require.NoError(t, err)
+
+	conn := &closeNotifyConn{Conn: clientConn, closed: make(chan struct{}, 8)}
+	var dialCount atomic.Int32
+	config.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		if dialCount.Add(1) > 1 {
+			return nil, errors.New("unexpected dial")
+		}
+		return conn, nil
+	}
+
+	_, err = pgconn.ConnectConfig(ctx, config)
+	require.Error(t, err)
+	require.NoError(t, <-serverErrChan)
+
+	// connectOne and asyncClose both close the conn. asyncClose does so after any cancel request, so once both have, the
+	// dial count is final.
+	for range 2 {
+		select {
+		case <-conn.closed:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for the connection to be closed")
+		}
+	}
+
+	require.EqualValues(t, 1, dialCount.Load(), "a cancel request was sent for a connection that never finished starting up")
 }
 
 func TestDeadlineContextWatcherHandler(t *testing.T) {
