@@ -2047,7 +2047,16 @@ func TestConnSimpleProtocolRefusesNonStandardConformingStrings(t *testing.T) {
 
 	pgxtest.SkipCockroachDB(t, conn, "Server does not support standard_conforming_strings = off (https://github.com/cockroachdb/cockroach/issues/36215)")
 
-	mustExec(t, conn, "set standard_conforming_strings to off")
+	// PostgreSQL 19 removed support for standard_conforming_strings = off, and YugabyteDB
+	// on a PostgreSQL 19 base rejects the setting with feature_not_supported. On such
+	// servers the unsafe state this test guards against cannot be reached.
+	if _, err := conn.Exec(context.Background(), "set standard_conforming_strings to off"); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "0A000" {
+			t.Skipf("Server does not support standard_conforming_strings = off: %v", err)
+		}
+		t.Fatalf("Exec unexpectedly failed with set standard_conforming_strings to off: %v", err)
+	}
 
 	var expected string
 	err := conn.QueryRow(
